@@ -205,6 +205,7 @@ impl SessionStore for BoundedStore {
             record.id = Id::default();
         }
         sessions.insert(record.id, record.clone());
+        drop(sessions);
         Ok(())
     }
 
@@ -212,6 +213,7 @@ impl SessionStore for BoundedStore {
         let mut sessions = self.0.lock().await;
         make_room(&mut sessions);
         sessions.insert(record.id, record.clone());
+        drop(sessions);
         Ok(())
     }
 
