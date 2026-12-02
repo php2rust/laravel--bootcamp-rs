@@ -4,6 +4,8 @@
 //! the same SQLite schema so it can run against a database Laravel created.
 
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::{env, process};
 
 use askama::Template;
 use axum::Router;
@@ -14,11 +16,14 @@ use axum::routing::{get, post};
 use chrono::{NaiveDateTime, Utc};
 use serde::Deserialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tokio::task::{self, JoinError};
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_sessions::cookie::SameSite;
 use tower_sessions::cookie::time::{Duration, OffsetDateTime};
-use tower_sessions::session::{Id, Record};
+use tower_sessions::session::{Error as SessionError, Id, Record};
 use tower_sessions::{Expiry, Session, SessionManagerLayer, SessionStore, session_store};
 
 const TS_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
@@ -46,7 +51,10 @@ impl IntoResponse for AppError {
             AppError::Home => return Redirect::to("/").into_response(),
             AppError::Forbidden => (StatusCode::FORBIDDEN, "Unauthorized"),
             AppError::NotFound => (StatusCode::NOT_FOUND, "Not Found"),
-            AppError::PageExpired => (StatusCode::from_u16(419).unwrap(), "Page Expired"),
+            AppError::PageExpired => (
+                StatusCode::from_u16(419).expect("419 is a valid status code"),
+                "Page Expired",
+            ),
             AppError::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
             AppError::Internal(detail) => {
                 // Log the detail server-side; never show it to the visitor.
@@ -68,9 +76,9 @@ macro_rules! internal_from {
 internal_from!(
     sqlx::Error,
     askama::Error,
-    tower_sessions::session::Error,
+    SessionError,
     bcrypt::BcryptError,
-    tokio::task::JoinError
+    JoinError
 );
 
 type AppResult<T = Response> = Result<T, AppError>;
@@ -101,6 +109,10 @@ impl Old {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "template view model: two independent display flags that home.html reads"
+)]
 struct ChirpView {
     id: i64,
     message: String,
@@ -164,7 +176,11 @@ const MAX_SESSIONS: usize = 50_000;
 /// expired sessions, then anonymous ones; signed-in sessions are kept, so a
 /// flood of anonymous traffic cannot sign people out.
 #[derive(Clone, Debug, Default)]
-struct BoundedStore(std::sync::Arc<tokio::sync::Mutex<HashMap<Id, Record>>>);
+#[expect(
+    clippy::disallowed_types,
+    reason = "the session layer clones the store per request; every clone must share one map"
+)]
+struct BoundedStore(Arc<Mutex<HashMap<Id, Record>>>);
 
 fn is_active(record: &Record) -> bool {
     record.expiry_date > OffsetDateTime::now_utc()
@@ -563,7 +579,7 @@ struct LoginForm {
 
 /// A bcrypt hash of a random value, checked when the email is unknown so that
 /// "no such user" and "wrong password" take the same time to answer.
-static DUMMY_HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
     bcrypt::hash(random_token(), BCRYPT_COST).expect("bcrypt can hash a random token")
 });
 
@@ -602,7 +618,7 @@ async fn login(
     };
     let password = form.password;
     // bcrypt is deliberately slow; keep it off the async worker threads.
-    let matches = tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash))
+    let matches = task::spawn_blocking(move || bcrypt::verify(password, &hash))
         .await?
         .unwrap_or(false);
 
@@ -721,7 +737,7 @@ async fn create_user(
 ) -> AppResult<i64> {
     // `$2y$` is the bcrypt variant PHP writes, so either app can verify
     // passwords stored by the other.
-    let hash = tokio::task::spawn_blocking(move || {
+    let hash = task::spawn_blocking(move || {
         bcrypt::hash_with_result(password, BCRYPT_COST)
             .map(|parts| parts.format_for_version(bcrypt::Version::TwoY))
     })
@@ -881,11 +897,11 @@ const CSP: &str = "default-src 'self'; script-src 'self'; \
     form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 
 async fn run() -> AppResult<()> {
-    let env = |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.to_string());
-    let db_path = env("DATABASE_PATH", "database.sqlite");
-    let static_dir = env("STATIC_DIR", "static");
-    let addr = env("BIND_ADDR", "127.0.0.1:8002");
-    let https_only = env("COOKIE_SECURE", "false") == "true";
+    let setting = |key: &str, default: &str| env::var(key).unwrap_or_else(|_| default.to_string());
+    let db_path = setting("DATABASE_PATH", "database.sqlite");
+    let static_dir = setting("STATIC_DIR", "static");
+    let addr = setting("BIND_ADDR", "127.0.0.1:8002");
+    let https_only = setting("COOKIE_SECURE", "false") == "true";
 
     let db = SqlitePoolOptions::new()
         .connect_with(
@@ -899,7 +915,7 @@ async fn run() -> AppResult<()> {
         sqlx::query(*statement).execute(&db).await?;
     }
 
-    if std::env::args().nth(1).as_deref() == Some("seed") {
+    if env::args().nth(1).as_deref() == Some("seed") {
         return seed(&db).await;
     }
 
@@ -933,7 +949,7 @@ async fn run() -> AppResult<()> {
         ))
         .with_state(db);
 
-    let listener = tokio::net::TcpListener::bind(&addr)
+    let listener = TcpListener::bind(&addr)
         .await
         .map_err(|e| AppError::Internal(format!("cannot bind {addr}: {e}")))?;
     println!("Chirper (Rust) listening on http://{addr}");
@@ -946,7 +962,7 @@ async fn run() -> AppResult<()> {
 async fn main() {
     if let Err(AppError::Internal(detail)) = run().await {
         eprintln!("fatal: {detail}");
-        std::process::exit(1);
+        process::exit(1);
     }
 }
 
