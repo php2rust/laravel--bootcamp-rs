@@ -66,6 +66,10 @@ missing_panics_doc = "warn"
 # #prefer-expect-over-unwrap
 unwrap_used = "warn"
 
+# Nursery lints, enabled one at a time (each fixed in its own commit).
+# `map_or`/`map_or_else` instead of an `if let`/`else` on an `Option`.
+option_if_let_else = "warn"
+
 # Not enabled: exhaustive_enums and exhaustive_structs
 # (#apply-non_exhaustive-to-publicly-exposed-enums). They protect published APIs from
 # breaking changes; these crates are internal (publish = false).

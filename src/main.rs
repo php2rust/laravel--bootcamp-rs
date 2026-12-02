@@ -499,10 +499,7 @@ async fn edit_chirp(
     let message = owned_chirp(&db, id, &user).await?;
     let ctx = page_ctx(&session, &db).await?;
     let (errors, old) = take_form_state(&session).await?;
-    let message_value = match old.0.get("message") {
-        Some(previous) => previous.clone(),
-        None => message,
-    };
+    let message_value = old.0.get("message").cloned().unwrap_or(message);
     render(EditTpl {
         ctx,
         chirp: EditChirp { id },
