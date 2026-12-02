@@ -71,6 +71,8 @@ unwrap_used = "warn"
 option_if_let_else = "warn"
 # Drop a lock guard as soon as it is no longer used.
 significant_drop_tightening = "warn"
+# `Self` for the type an `impl` is for.
+use_self = "warn"
 
 # Not enabled: exhaustive_enums and exhaustive_structs
 # (#apply-non_exhaustive-to-publicly-exposed-enums). They protect published APIs from

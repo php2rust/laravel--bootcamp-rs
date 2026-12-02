@@ -47,16 +47,16 @@ enum AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, text) = match self {
-            AppError::Login => return Redirect::to("/login").into_response(),
-            AppError::Home => return Redirect::to("/").into_response(),
-            AppError::Forbidden => (StatusCode::FORBIDDEN, "Unauthorized"),
-            AppError::NotFound => (StatusCode::NOT_FOUND, "Not Found"),
-            AppError::PageExpired => (
+            Self::Login => return Redirect::to("/login").into_response(),
+            Self::Home => return Redirect::to("/").into_response(),
+            Self::Forbidden => (StatusCode::FORBIDDEN, "Unauthorized"),
+            Self::NotFound => (StatusCode::NOT_FOUND, "Not Found"),
+            Self::PageExpired => (
                 StatusCode::from_u16(419).expect("419 is a valid status code"),
                 "Page Expired",
             ),
-            AppError::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
-            AppError::Internal(detail) => {
+            Self::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
+            Self::Internal(detail) => {
                 // Log the detail server-side; never show it to the visitor.
                 eprintln!("internal error: {detail}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Server Error")
@@ -69,7 +69,7 @@ impl IntoResponse for AppError {
 macro_rules! internal_from {
     ($($t:ty),*) => {$(
         impl From<$t> for AppError {
-            fn from(e: $t) -> Self { AppError::Internal(e.to_string()) }
+            fn from(e: $t) -> Self { Self::Internal(e.to_string()) }
         }
     )*};
 }
