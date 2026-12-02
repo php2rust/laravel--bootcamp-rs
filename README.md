@@ -89,6 +89,15 @@ migrations; both apps can read and write the same file.
 cargo test
 ```
 
+### Port check
+
+`python scripts/port_check.py` runs every check a change must pass:
+`cargo +nightly fmt --all --check` (rustfmt.toml has nightly-only options),
+`cargo clippy --workspace --all-targets -- -D warnings` and
+`cargo test --workspace --all-features`. It runs them all, lists the failures
+at the end and exits non-zero if any failed. The compiler version is pinned in
+`rust-toolchain.toml`.
+
 ## Container image and measurements
 
 `docker build -t chirper-rs .` produces a static binary on an empty base image
