@@ -5,6 +5,12 @@ Keep changes focused, preserve the documented application behavior, and
 retain upstream license and copyright notices. Report the checks actually
 run. Do not commit generated build output.
 
+## Checks
+
+Run `python scripts/port_check.py` before every commit: nightly rustfmt check,
+`cargo clippy --workspace --all-targets -- -D warnings` and
+`cargo test --workspace --all-features`. It must pass.
+
 ## Binary files
 
 Never add or commit binary files. No exceptions.
