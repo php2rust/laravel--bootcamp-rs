@@ -6,26 +6,20 @@
 use std::collections::HashMap;
 
 use askama::Template;
-use axum::{
-    Router,
-    extract::{Form, Path, State},
-    http::{HeaderName, HeaderValue, StatusCode, header},
-    response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
-};
+use axum::Router;
+use axum::extract::{Form, Path, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
 use chrono::{NaiveDateTime, Utc};
 use serde::Deserialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
-use tower_sessions::{
-    Expiry, Session, SessionManagerLayer, SessionStore,
-    cookie::{
-        SameSite,
-        time::{Duration, OffsetDateTime},
-    },
-    session::{Id, Record},
-    session_store,
-};
+use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeaderLayer;
+use tower_sessions::cookie::SameSite;
+use tower_sessions::cookie::time::{Duration, OffsetDateTime};
+use tower_sessions::session::{Id, Record};
+use tower_sessions::{Expiry, Session, SessionManagerLayer, SessionStore, session_store};
 
 const TS_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 const BCRYPT_COST: u32 = 12; // Laravel 12 default (BCRYPT_ROUNDS=12)
