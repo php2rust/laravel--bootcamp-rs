@@ -1,5 +1,24 @@
 # chirper-rs
 
+<a href="https://www.php2rust.io/"><img src="php2rust.svg" alt="php2rust — PHP to Rust" width="360" height="88"></a>
+
+[Website](https://www.php2rust.io/) · [All projects](https://github.com/php2rust)
+
+## Purpose
+
+The main purpose of php2rust is to support the migration of applications
+built on PHP's Symfony framework to Rust. The long-term goal is to replace
+all non-Rust code in those applications while preserving application behavior.
+
+Dependencies are ported as separate projects to keep the code modular,
+reduce complexity, and make each component easier to develop and maintain.
+
+**These ports are migration components, not drop-in replacements for PHP
+packages.** They provide building blocks for converting applications to Rust;
+they are not intended to be installed in an existing PHP application as
+package substitutes. Supported behavior is limited to each project's
+documented scope.
+
 A Rust port of **Chirper**, the demo app from the official
 [Laravel Bootcamp](https://github.com/laravel/bootcamp) (Laravel 12, Blade, Tailwind, SQLite).
 
@@ -98,3 +117,4 @@ MIT. Templates, markup and static assets are derived from
 [laravel/bootcamp](https://github.com/laravel/bootcamp), whose `composer.json`
 declares the MIT licence. The Chirper and Laravel logos in the layout belong to
 Laravel and are kept only so the port can be compared with the original.
+
