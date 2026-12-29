@@ -4,11 +4,11 @@
 # cargo-auditable records the dependency list inside the binary so that image
 # scanners such as Trivy can check the crates it was built from.
 #
-# The base image is pinned by digest (rust:1.100.1-alpine, multi-arch index);
+# The base image is pinned by digest (rust:1.101.0-alpine, multi-arch index);
 # rust-toolchain.toml pins the same compiler. To update both, change the tag
 # and the digest (`docker buildx imagetools inspect rust:<version>-alpine`)
 # together with rust-toolchain.toml.
-FROM rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
+FROM rust:1.101.0-alpine@sha256:fe64528d8717657eee4fabfeebf47335ac9e4f3b942008276853e8e0adb12c09 AS build
 RUN apk add --no-cache musl-dev
 # Its own layer, so it is built once and reused until this line changes.
 RUN cargo install cargo-auditable --locked --version 0.7.8
