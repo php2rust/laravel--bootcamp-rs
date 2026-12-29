@@ -1,4 +1,4 @@
-# chirper-rs
+# laravel--chirper-axum-rs
 
 <a href="https://www.php2rust.io/"><img src="php2rust.svg" alt="php2rust — PHP to Rust" width="360" height="88"></a>
 
@@ -27,6 +27,12 @@ same database schema. It exists as a small before/after case study for
 migrating a Laravel site to Rust.
 
 This is an unofficial port. It is not affiliated with or endorsed by Laravel.
+
+There are two ports of the same demo, so that they can be compared. This one uses
+axum, Askama and sqlx, without Laravel. The other one,
+[laravel--chirper-laravel-rs](https://github.com/php2rust/laravel--chirper-laravel-rs),
+uses Laravel for Rust, and its README compares the speed and memory of both ports
+and the PHP original. The program and the crate here keep the name `chirper-rs`.
 
 ## Stack
 
@@ -119,6 +125,10 @@ limited to 2 CPUs and 512 MB, 50 connections to `/` for 30 seconds:
 
 Most of the Trivy difference comes from the Debian base of `php:8.4-apache`;
 `php:8.4-fpm-alpine` alone had one finding. Laravel Octane was not tested.
+
+A scan is correct only for its date. On 2026-12-29, Trivy 0.77.0 found one problem in
+this port (`cookie` 0.18.2, CVE-2026-140014), and `cargo audit` found six. After a
+package update on the same day, both found none.
 
 ## Credits and licence
 
