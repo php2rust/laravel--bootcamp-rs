@@ -247,6 +247,7 @@ dependencies = [
  "mimalloc",
  "rand 0.10.5",
  "serde",
+ "serde_json",
  "tokio",
  "tower-http",
  "tower-sessions",

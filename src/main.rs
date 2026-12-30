@@ -4,7 +4,7 @@
 //! the same SQLite schema so it can run against a database Laravel created.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::{env, process};
 
 use askama::Template;
@@ -20,8 +20,8 @@ use deadpool_sqlite::{
 };
 use mimalloc::MiMalloc;
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
 use tokio::task::{self, JoinError};
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -211,68 +211,83 @@ fn render(tpl: impl Template) -> AppResult {
 
 // ---------------------------------------------------------- session store ---
 
-/// Most sessions kept in memory at once. Every visitor gets a session (it
-/// holds their CSRF token), so without a limit a flood of anonymous requests
-/// would grow memory until the process is killed.
-const MAX_SESSIONS: usize = 50_000;
+/// "Remember me" lasts this long, so an older row is of no use to anyone.
+const LONGEST_SESSION: Duration = Duration::days(30);
 
-/// An in-memory session store with a size limit. When it is full it drops
-/// expired sessions, then anonymous ones; signed-in sessions are kept, so a
-/// flood of anonymous traffic cannot sign people out.
-#[derive(Clone, Debug, Default)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "the session layer clones the store per request; every clone must share one map"
-)]
-struct BoundedStore(Arc<Mutex<HashMap<Id, Record>>>);
+/// Keeps sessions in the `sessions` table that Laravel's migrations create.
+/// Laravel for PHP cannot read these rows, and this port cannot read PHP's.
+#[derive(Clone, Debug)]
+struct DatabaseStore(Pool);
 
-fn is_active(record: &Record) -> bool {
-    record.expiry_date > OffsetDateTime::now_utc()
+fn store_error(error: impl Into<AppError>) -> session_store::Error {
+    session_store::Error::Backend(match error.into() {
+        AppError::Internal(detail) => detail,
+        _ => "session query failed".into(),
+    })
 }
 
-fn make_room(sessions: &mut HashMap<Id, Record>) {
-    if sessions.len() < MAX_SESSIONS {
-        return;
-    }
-    sessions.retain(|_, record| is_active(record));
-    if sessions.len() >= MAX_SESSIONS {
-        sessions.retain(|_, record| record.data.contains_key("user_id"));
+impl DatabaseStore {
+    async fn write(&self, record: &Record, sql: &'static str) -> session_store::Result<()> {
+        let id = record.id.to_string();
+        let user_id = record.data.get("user_id").and_then(Value::as_i64);
+        let payload = serde_json::to_string(record)
+            .map_err(|e| session_store::Error::Encode(e.to_string()))?;
+        query(&self.0, move |conn| {
+            let now = OffsetDateTime::now_utc();
+            // Like Laravel: 2 requests in 100 also remove the old rows. Also empty the write-ahead
+            // log: when some connection is always reading, SQLite does not do that by itself.
+            if rand::random_ratio(2, 100) {
+                conn.query_row("pragma wal_checkpoint(restart)", [], |_| Ok(()))?;
+                conn.prepare_cached("delete from sessions where last_activity < ?")?
+                    .execute([(now - LONGEST_SESSION).unix_timestamp()])?;
+            }
+            conn.prepare_cached(sql)?
+                .execute(params![id, user_id, payload, now.unix_timestamp()])
+        })
+        .await
+        .map_err(store_error)?;
+        Ok(())
     }
 }
 
 #[async_trait::async_trait]
-impl SessionStore for BoundedStore {
+impl SessionStore for DatabaseStore {
     async fn create(&self, record: &mut Record) -> session_store::Result<()> {
-        let mut sessions = self.0.lock().await;
-        make_room(&mut sessions);
-        while sessions.contains_key(&record.id) {
-            record.id = Id::default();
-        }
-        sessions.insert(record.id, record.clone());
-        drop(sessions);
-        Ok(())
+        // The ID has 128 random bits. If it did exist, the insert would fail.
+        let sql = "insert into sessions (id, user_id, payload, last_activity) values (?, ?, ?, ?)";
+        self.write(record, sql).await
     }
 
     async fn save(&self, record: &Record) -> session_store::Result<()> {
-        let mut sessions = self.0.lock().await;
-        make_room(&mut sessions);
-        sessions.insert(record.id, record.clone());
-        drop(sessions);
-        Ok(())
+        let sql = "insert into sessions (id, user_id, payload, last_activity) values (?, ?, ?, ?)
+                   on conflict (id) do update set user_id = excluded.user_id,
+                   payload = excluded.payload, last_activity = excluded.last_activity";
+        self.write(record, sql).await
     }
 
     async fn load(&self, session_id: &Id) -> session_store::Result<Option<Record>> {
-        Ok(self
-            .0
-            .lock()
-            .await
-            .get(session_id)
-            .filter(|record| is_active(record))
-            .cloned())
+        let id = session_id.to_string();
+        let payload: Option<String> = query(&self.0, move |conn| {
+            conn.prepare_cached("select payload from sessions where id = ?")?
+                .query_row([id], |row| row.get(0))
+                .optional()
+        })
+        .await
+        .map_err(store_error)?;
+        // A row that this port cannot read, such as one from PHP, is a new visitor.
+        Ok(payload
+            .and_then(|payload| serde_json::from_str::<Record>(&payload).ok())
+            .filter(|record| record.expiry_date > OffsetDateTime::now_utc()))
     }
 
     async fn delete(&self, session_id: &Id) -> session_store::Result<()> {
-        self.0.lock().await.remove(session_id);
+        let id = session_id.to_string();
+        query(&self.0, move |conn| {
+            conn.prepare_cached("delete from sessions where id = ?")?
+                .execute([id])
+        })
+        .await
+        .map_err(store_error)?;
         Ok(())
     }
 }
@@ -842,6 +857,15 @@ const SCHEMA: &str = "
         created_at datetime,
         updated_at datetime);
     create unique index if not exists users_email_unique on users (email);
+    create table if not exists sessions (
+        id varchar primary key not null,
+        user_id integer,
+        ip_address varchar,
+        user_agent text,
+        payload text not null,
+        last_activity integer not null);
+    create index if not exists sessions_user_id_index on sessions (user_id);
+    create index if not exists sessions_last_activity_index on sessions (last_activity);
     create table if not exists chirps (
         id integer primary key autoincrement not null,
         user_id integer not null,
@@ -962,7 +986,7 @@ async fn run() -> AppResult<()> {
         return seed(&db).await;
     }
 
-    let sessions = SessionManagerLayer::new(BoundedStore::default())
+    let sessions = SessionManagerLayer::new(DatabaseStore(db.clone()))
         .with_name("chirper_session")
         .with_secure(https_only)
         .with_http_only(true)
@@ -1011,6 +1035,8 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn at(secs_ago: i64) -> String {
@@ -1053,32 +1079,27 @@ mod tests {
         assert!(!looks_like_email("a b@c.com"));
     }
 
-    fn record(signed_in: bool, minutes_left: i64) -> Record {
-        let mut data = HashMap::new();
-        if signed_in {
-            data.insert("user_id".to_string(), 1.into());
-        }
-        Record {
+    #[tokio::test]
+    async fn sessions_survive_in_the_database_until_they_expire() {
+        let path = env::temp_dir().join(format!("chirper-{}.sqlite", random_token()));
+        let db = connect(path.to_str().unwrap()).ok().unwrap();
+        query(&db, |conn| conn.execute_batch(SCHEMA))
+            .await
+            .ok()
+            .unwrap();
+        let store = DatabaseStore(db);
+        let mut record = Record {
             id: Id::default(),
-            data,
-            expiry_date: OffsetDateTime::now_utc() + Duration::minutes(minutes_left),
-        }
-    }
-
-    #[test]
-    fn a_full_store_drops_expired_then_anonymous_sessions() {
-        let mut sessions = HashMap::new();
-        let keep = record(true, 30);
-        sessions.insert(keep.id, keep.clone());
-        let expired = record(true, -1);
-        sessions.insert(expired.id, expired);
-        while sessions.len() <= MAX_SESSIONS {
-            let anonymous = record(false, 30);
-            sessions.insert(anonymous.id, anonymous);
-        }
-        make_room(&mut sessions);
-        assert_eq!(sessions.len(), 1);
-        assert!(sessions.contains_key(&keep.id));
+            data: HashMap::from([("user_id".to_string(), 1.into())]),
+            expiry_date: OffsetDateTime::now_utc() + Duration::minutes(5),
+        };
+        store.create(&mut record).await.unwrap();
+        assert_eq!(store.load(&record.id).await.unwrap(), Some(record.clone()));
+        record.expiry_date = OffsetDateTime::now_utc() - Duration::minutes(1);
+        store.save(&record).await.unwrap();
+        assert_eq!(store.load(&record.id).await.unwrap(), None);
+        store.delete(&record.id).await.unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
