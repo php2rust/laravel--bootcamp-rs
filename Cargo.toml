@@ -12,9 +12,12 @@ async-trait = "0.1.92"
 axum = "0.8.9"
 bcrypt = "0.19.3"
 chrono = "0.4.45"
+# The driver that Laravel for Rust 0.7.0 uses (rusqlite 0.43.0, bundled SQLite), with a pool.
+deadpool-sqlite = { version = "0.15.0", features = ["bundled", "cache"] }
+# Laravel for Rust applications use this allocator, too.
+mimalloc = "0.1.52"
 rand = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net"] }
 tower-http = { version = "0.7.1", features = ["fs", "set-header"] }
 tower-sessions = "0.15.0"
