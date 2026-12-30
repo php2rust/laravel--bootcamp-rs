@@ -4,7 +4,7 @@
 //! the same SQLite schema so it can run against a database Laravel created.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::{env, process};
 
 use askama::Template;
@@ -13,11 +13,15 @@ use axum::extract::{Form, Path, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use chrono::{NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use deadpool_sqlite::rusqlite::{self, Connection, OptionalExtension, params};
+use deadpool_sqlite::{
+    BuildError, Config, Hook, HookError, InteractError, Pool, PoolError, QueueMode, Runtime,
+};
+use mimalloc::MiMalloc;
 use serde::Deserialize;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
 use tokio::task::{self, JoinError};
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -25,6 +29,10 @@ use tower_sessions::cookie::SameSite;
 use tower_sessions::cookie::time::{Duration, OffsetDateTime};
 use tower_sessions::session::{Error as SessionError, Id, Record};
 use tower_sessions::{Expiry, Session, SessionManagerLayer, SessionStore, session_store};
+
+/// The allocator that Laravel for Rust applications use.
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 const TS_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 const BCRYPT_COST: u32 = 12; // Laravel 12 default (BCRYPT_ROUNDS=12)
@@ -74,7 +82,10 @@ macro_rules! internal_from {
     )*};
 }
 internal_from!(
-    sqlx::Error,
+    rusqlite::Error,
+    PoolError,
+    BuildError,
+    InteractError,
     askama::Error,
     SessionError,
     bcrypt::BcryptError,
@@ -82,6 +93,39 @@ internal_from!(
 );
 
 type AppResult<T = Response> = Result<T, AppError>;
+
+// -------------------------------------------------------------- database ---
+
+/// The pool size and the settings that Laravel for Rust 0.7.0 uses by default.
+const MAX_CONNECTIONS: usize = 10;
+const PRAGMAS: &str = "pragma foreign_keys = on; pragma journal_mode = wal; \
+    pragma synchronous = normal; pragma busy_timeout = 5000;";
+
+fn connect(path: &str) -> AppResult<Pool> {
+    let setup = Hook::async_fn(|conn, _| {
+        Box::pin(async move {
+            conn.interact(|conn| conn.execute_batch(PRAGMAS))
+                .await
+                .map_err(|e| HookError::message(e.to_string()))?
+                .map_err(HookError::Backend)
+        })
+    });
+    Ok(Config::new(path)
+        .builder(Runtime::Tokio1)
+        .expect("this configuration cannot fail")
+        .max_size(MAX_CONNECTIONS)
+        .queue_mode(QueueMode::Lifo)
+        .post_create(setup)
+        .build()?)
+}
+
+/// Run a query on a pooled connection, off the async worker threads.
+async fn query<T: Send + 'static>(
+    db: &Pool,
+    run: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+) -> AppResult<T> {
+    Ok(db.get().await?.interact(|conn| run(conn)).await??)
+}
 
 // ----------------------------------------------------------- view models ---
 
@@ -167,68 +211,83 @@ fn render(tpl: impl Template) -> AppResult {
 
 // ---------------------------------------------------------- session store ---
 
-/// Most sessions kept in memory at once. Every visitor gets a session (it
-/// holds their CSRF token), so without a limit a flood of anonymous requests
-/// would grow memory until the process is killed.
-const MAX_SESSIONS: usize = 50_000;
+/// "Remember me" lasts this long, so an older row is of no use to anyone.
+const LONGEST_SESSION: Duration = Duration::days(30);
 
-/// An in-memory session store with a size limit. When it is full it drops
-/// expired sessions, then anonymous ones; signed-in sessions are kept, so a
-/// flood of anonymous traffic cannot sign people out.
-#[derive(Clone, Debug, Default)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "the session layer clones the store per request; every clone must share one map"
-)]
-struct BoundedStore(Arc<Mutex<HashMap<Id, Record>>>);
+/// Keeps sessions in the `sessions` table that Laravel's migrations create.
+/// Laravel for PHP cannot read these rows, and this port cannot read PHP's.
+#[derive(Clone, Debug)]
+struct DatabaseStore(Pool);
 
-fn is_active(record: &Record) -> bool {
-    record.expiry_date > OffsetDateTime::now_utc()
+fn store_error(error: impl Into<AppError>) -> session_store::Error {
+    session_store::Error::Backend(match error.into() {
+        AppError::Internal(detail) => detail,
+        _ => "session query failed".into(),
+    })
 }
 
-fn make_room(sessions: &mut HashMap<Id, Record>) {
-    if sessions.len() < MAX_SESSIONS {
-        return;
-    }
-    sessions.retain(|_, record| is_active(record));
-    if sessions.len() >= MAX_SESSIONS {
-        sessions.retain(|_, record| record.data.contains_key("user_id"));
+impl DatabaseStore {
+    async fn write(&self, record: &Record, sql: &'static str) -> session_store::Result<()> {
+        let id = record.id.to_string();
+        let user_id = record.data.get("user_id").and_then(Value::as_i64);
+        let payload = serde_json::to_string(record)
+            .map_err(|e| session_store::Error::Encode(e.to_string()))?;
+        query(&self.0, move |conn| {
+            let now = OffsetDateTime::now_utc();
+            // Like Laravel: 2 requests in 100 also remove the old rows. Also empty the write-ahead
+            // log: when some connection is always reading, SQLite does not do that by itself.
+            if rand::random_ratio(2, 100) {
+                conn.query_row("pragma wal_checkpoint(restart)", [], |_| Ok(()))?;
+                conn.prepare_cached("delete from sessions where last_activity < ?")?
+                    .execute([(now - LONGEST_SESSION).unix_timestamp()])?;
+            }
+            conn.prepare_cached(sql)?
+                .execute(params![id, user_id, payload, now.unix_timestamp()])
+        })
+        .await
+        .map_err(store_error)?;
+        Ok(())
     }
 }
 
 #[async_trait::async_trait]
-impl SessionStore for BoundedStore {
+impl SessionStore for DatabaseStore {
     async fn create(&self, record: &mut Record) -> session_store::Result<()> {
-        let mut sessions = self.0.lock().await;
-        make_room(&mut sessions);
-        while sessions.contains_key(&record.id) {
-            record.id = Id::default();
-        }
-        sessions.insert(record.id, record.clone());
-        drop(sessions);
-        Ok(())
+        // The ID has 128 random bits. If it did exist, the insert would fail.
+        let sql = "insert into sessions (id, user_id, payload, last_activity) values (?, ?, ?, ?)";
+        self.write(record, sql).await
     }
 
     async fn save(&self, record: &Record) -> session_store::Result<()> {
-        let mut sessions = self.0.lock().await;
-        make_room(&mut sessions);
-        sessions.insert(record.id, record.clone());
-        drop(sessions);
-        Ok(())
+        let sql = "insert into sessions (id, user_id, payload, last_activity) values (?, ?, ?, ?)
+                   on conflict (id) do update set user_id = excluded.user_id,
+                   payload = excluded.payload, last_activity = excluded.last_activity";
+        self.write(record, sql).await
     }
 
     async fn load(&self, session_id: &Id) -> session_store::Result<Option<Record>> {
-        Ok(self
-            .0
-            .lock()
-            .await
-            .get(session_id)
-            .filter(|record| is_active(record))
-            .cloned())
+        let id = session_id.to_string();
+        let payload: Option<String> = query(&self.0, move |conn| {
+            conn.prepare_cached("select payload from sessions where id = ?")?
+                .query_row([id], |row| row.get(0))
+                .optional()
+        })
+        .await
+        .map_err(store_error)?;
+        // A row that this port cannot read, such as one from PHP, is a new visitor.
+        Ok(payload
+            .and_then(|payload| serde_json::from_str::<Record>(&payload).ok())
+            .filter(|record| record.expiry_date > OffsetDateTime::now_utc()))
     }
 
     async fn delete(&self, session_id: &Id) -> session_store::Result<()> {
-        self.0.lock().await.remove(session_id);
+        let id = session_id.to_string();
+        query(&self.0, move |conn| {
+            conn.prepare_cached("delete from sessions where id = ?")?
+                .execute([id])
+        })
+        .await
+        .map_err(store_error)?;
         Ok(())
     }
 }
@@ -264,29 +323,35 @@ async fn verify_csrf(session: &Session, submitted: &str) -> AppResult<()> {
     }
 }
 
-async fn current_user(session: &Session, db: &SqlitePool) -> AppResult<Option<User>> {
+async fn current_user(session: &Session, db: &Pool) -> AppResult<Option<User>> {
     let Some(id) = session.get::<i64>("user_id").await? else {
         return Ok(None);
     };
-    let row = sqlx::query_as::<_, (i64, String)>("select id, name from users where id = ?")
-        .bind(id)
-        .fetch_optional(db)
-        .await?;
-    Ok(row.map(|(id, name)| User { id, name }))
+    query(db, move |conn| {
+        conn.prepare_cached("select id, name from users where id = ?")?
+            .query_row([id], |row| {
+                Ok(User {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                })
+            })
+            .optional()
+    })
+    .await
 }
 
-async fn require_user(session: &Session, db: &SqlitePool) -> AppResult<User> {
+async fn require_user(session: &Session, db: &Pool) -> AppResult<User> {
     current_user(session, db).await?.ok_or(AppError::Login)
 }
 
-async fn require_guest(session: &Session, db: &SqlitePool) -> AppResult<()> {
+async fn require_guest(session: &Session, db: &Pool) -> AppResult<()> {
     match current_user(session, db).await? {
         Some(_) => Err(AppError::Home),
         None => Ok(()),
     }
 }
 
-async fn page_ctx(session: &Session, db: &SqlitePool) -> AppResult<Ctx> {
+async fn page_ctx(session: &Session, db: &Pool) -> AppResult<Ctx> {
     Ok(Ctx {
         user: current_user(session, db).await?,
         csrf: csrf_token(session).await?,
@@ -397,32 +462,48 @@ fn diff_for_humans(then: NaiveDateTime, now: NaiveDateTime) -> String {
 
 // -------------------------------------------------------------- handlers ---
 
-async fn home(State(db): State<SqlitePool>, session: Session) -> AppResult {
+async fn home(State(db): State<Pool>, session: Session) -> AppResult {
     let ctx = page_ctx(&session, &db).await?;
     let (errors, old) = take_form_state(&session).await?;
     let viewer_id = ctx.user.as_ref().map(|u| u.id);
     let now = Utc::now().naive_utc();
 
-    let rows = sqlx::query_as::<_, (i64, i64, String, String, String, String, String)>(
-        "select c.id, c.user_id, c.message, c.created_at, c.updated_at, u.name, u.email
-         from chirps c join users u on u.id = c.user_id
-         order by c.created_at desc limit 50",
-    )
-    .fetch_all(&db)
+    // Only the reading happens on the connection: a long read stops SQLite from emptying its log.
+    let rows = query(&db, |conn| {
+        conn.prepare_cached(
+            "select c.id, c.user_id, c.message, c.created_at, c.updated_at, u.name, u.email
+             from chirps c join users u on u.id = c.user_id
+             order by c.created_at desc limit 50",
+        )?
+        .query_map([], |row| {
+            <(
+                i64,
+                i64,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+                String,
+            )>::try_from(row)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    })
     .await?;
 
     let chirps = rows
         .into_iter()
         .map(
             |(id, user_id, message, created_at, updated_at, user_name, email)| {
-                let created = parse_ts(&created_at);
+                // Laravel's `timestamps()` columns allow null.
+                let created = parse_ts(&created_at.unwrap_or_default());
+                let updated = parse_ts(&updated_at.unwrap_or_default());
                 ChirpView {
                     id,
                     message,
                     user_name,
                     avatar_key: urlencoding::encode(&email).into_owned(),
                     ago: diff_for_humans(created, now),
-                    edited: parse_ts(&updated_at) > created + chrono::Duration::seconds(5),
+                    edited: updated > created + chrono::Duration::seconds(5),
                     owned: viewer_id == Some(user_id),
                 }
             },
@@ -447,8 +528,11 @@ struct ChirpForm {
     message: String,
 }
 
+const INSERT_CHIRP: &str =
+    "insert into chirps (user_id, message, created_at, updated_at) values (?, ?, ?, ?)";
+
 async fn store_chirp(
-    State(db): State<SqlitePool>,
+    State(db): State<Pool>,
     session: Session,
     Form(form): Form<ChirpForm>,
 ) -> AppResult {
@@ -463,15 +547,11 @@ async fn store_chirp(
         }
     };
 
-    let ts = now();
-    sqlx::query(
-        "insert into chirps (user_id, message, created_at, updated_at) values (?, ?, ?, ?)",
-    )
-    .bind(user.id)
-    .bind(message)
-    .bind(&ts)
-    .bind(&ts)
-    .execute(&db)
+    query(&db, move |conn| {
+        let ts = now();
+        conn.prepare_cached(INSERT_CHIRP)?
+            .execute(params![user.id, message, ts, ts])
+    })
     .await?;
 
     flash(&session, "Your chirp has been posted!").await?;
@@ -479,24 +559,21 @@ async fn store_chirp(
 }
 
 /// Load a chirp and enforce that the signed-in user owns it.
-async fn owned_chirp(db: &SqlitePool, id: i64, user: &User) -> AppResult<String> {
-    let (owner_id, message) =
-        sqlx::query_as::<_, (i64, String)>("select user_id, message from chirps where id = ?")
-            .bind(id)
-            .fetch_optional(db)
-            .await?
-            .ok_or(AppError::NotFound)?;
+async fn owned_chirp(db: &Pool, id: i64, user: &User) -> AppResult<String> {
+    let (owner_id, message) = query(db, move |conn| {
+        conn.prepare_cached("select user_id, message from chirps where id = ?")?
+            .query_row([id], |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)))
+            .optional()
+    })
+    .await?
+    .ok_or(AppError::NotFound)?;
     if owner_id != user.id {
         return Err(AppError::Forbidden);
     }
     Ok(message)
 }
 
-async fn edit_chirp(
-    State(db): State<SqlitePool>,
-    session: Session,
-    Path(id): Path<i64>,
-) -> AppResult {
+async fn edit_chirp(State(db): State<Pool>, session: Session, Path(id): Path<i64>) -> AppResult {
     let user = require_user(&session, &db).await?;
     let message = owned_chirp(&db, id, &user).await?;
     let ctx = page_ctx(&session, &db).await?;
@@ -513,7 +590,7 @@ async fn edit_chirp(
 /// HTML forms can only POST, so (as in Laravel) a hidden `_method` field
 /// selects between update (PUT) and delete (DELETE).
 async fn modify_chirp(
-    State(db): State<SqlitePool>,
+    State(db): State<Pool>,
     session: Session,
     Path(id): Path<i64>,
     Form(form): Form<ChirpForm>,
@@ -538,19 +615,19 @@ async fn modify_chirp(
                     .await;
                 }
             };
-            sqlx::query("update chirps set message = ?, updated_at = ? where id = ?")
-                .bind(message)
-                .bind(now())
-                .bind(id)
-                .execute(&db)
-                .await?;
+            query(&db, move |conn| {
+                conn.prepare_cached("update chirps set message = ?, updated_at = ? where id = ?")?
+                    .execute(params![message, now(), id])
+            })
+            .await?;
             flash(&session, "Chirp updated!").await?;
         }
         "DELETE" => {
-            sqlx::query("delete from chirps where id = ?")
-                .bind(id)
-                .execute(&db)
-                .await?;
+            query(&db, move |conn| {
+                conn.prepare_cached("delete from chirps where id = ?")?
+                    .execute([id])
+            })
+            .await?;
             flash(&session, "Chirp deleted!").await?;
         }
         _ => return Err(AppError::MethodNotAllowed),
@@ -558,7 +635,7 @@ async fn modify_chirp(
     Ok(Redirect::to("/").into_response())
 }
 
-async fn login_page(State(db): State<SqlitePool>, session: Session) -> AppResult {
+async fn login_page(State(db): State<Pool>, session: Session) -> AppResult {
     require_guest(&session, &db).await?;
     let ctx = page_ctx(&session, &db).await?;
     let (errors, old) = take_form_state(&session).await?;
@@ -582,11 +659,7 @@ static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
     bcrypt::hash(random_token(), BCRYPT_COST).expect("bcrypt can hash a random token")
 });
 
-async fn login(
-    State(db): State<SqlitePool>,
-    session: Session,
-    Form(form): Form<LoginForm>,
-) -> AppResult {
+async fn login(State(db): State<Pool>, session: Session, Form(form): Form<LoginForm>) -> AppResult {
     verify_csrf(&session, &form.token).await?;
     require_guest(&session, &db).await?;
 
@@ -607,10 +680,15 @@ async fn login(
         return back_with_errors(&session, "/login", errors, &[("email", &email)]).await;
     }
 
-    let row = sqlx::query_as::<_, (i64, String)>("select id, password from users where email = ?")
-        .bind(&email)
-        .fetch_optional(&db)
-        .await?;
+    let login_email = email.clone();
+    let row = query(&db, move |conn| {
+        conn.prepare_cached("select id, password from users where email = ?")?
+            .query_row([login_email], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()
+    })
+    .await?;
     let (user_id, hash) = match row {
         Some((id, hash)) => (Some(id), hash),
         None => (None, DUMMY_HASH.clone()),
@@ -637,7 +715,7 @@ async fn login(
     }
 }
 
-async fn register_page(State(db): State<SqlitePool>, session: Session) -> AppResult {
+async fn register_page(State(db): State<Pool>, session: Session) -> AppResult {
     require_guest(&session, &db).await?;
     let ctx = page_ctx(&session, &db).await?;
     let (errors, old) = take_form_state(&session).await?;
@@ -659,7 +737,7 @@ struct RegisterForm {
 }
 
 async fn register(
-    State(db): State<SqlitePool>,
+    State(db): State<Pool>,
     session: Session,
     Form(form): Form<RegisterForm>,
 ) -> AppResult {
@@ -692,11 +770,12 @@ async fn register(
             "The email field must not be greater than 255 characters.".into(),
         );
     } else {
-        let taken = sqlx::query_as::<_, (i64,)>("select id from users where email = ?")
-            .bind(&email)
-            .fetch_optional(&db)
-            .await?
-            .is_some();
+        let new_email = email.clone();
+        let taken = query(&db, move |conn| {
+            conn.prepare_cached("select id from users where email = ?")?
+                .exists([new_email])
+        })
+        .await?;
         if taken {
             errors.insert("email".into(), "The email has already been taken.".into());
         }
@@ -721,19 +800,13 @@ async fn register(
         return back_with_errors(&session, "/register", errors, &old).await;
     }
 
-    let user_id = create_user(&db, &name, &email, form.password, &now()).await?;
+    let user_id = create_user(&db, name, email, form.password).await?;
     sign_in(&session, user_id, false).await?;
     flash(&session, "Welcome to Chirper!").await?;
     Ok(Redirect::to("/").into_response())
 }
 
-async fn create_user(
-    db: &SqlitePool,
-    name: &str,
-    email: &str,
-    password: String,
-    ts: &str,
-) -> AppResult<i64> {
+async fn create_user(db: &Pool, name: String, email: String, password: String) -> AppResult<i64> {
     // `$2y$` is the bcrypt variant PHP writes, so either app can verify
     // passwords stored by the other.
     let hash = task::spawn_blocking(move || {
@@ -741,17 +814,14 @@ async fn create_user(
             .map(|parts| parts.format_for_version(bcrypt::Version::TwoY))
     })
     .await??;
-    let result = sqlx::query(
-        "insert into users (name, email, password, created_at, updated_at) values (?, ?, ?, ?, ?)",
-    )
-    .bind(name)
-    .bind(email)
-    .bind(hash)
-    .bind(ts)
-    .bind(ts)
-    .execute(db)
-    .await?;
-    Ok(result.last_insert_rowid())
+    query(db, move |conn| {
+        let ts = now();
+        conn.prepare_cached(
+            "insert into users (name, email, password, created_at, updated_at) values (?, ?, ?, ?, ?)",
+        )?
+        .insert(params![name, email, hash, ts, ts])
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -761,7 +831,7 @@ struct TokenForm {
 }
 
 async fn logout(
-    State(db): State<SqlitePool>,
+    State(db): State<Pool>,
     session: Session,
     Form(form): Form<TokenForm>,
 ) -> AppResult {
@@ -776,8 +846,8 @@ async fn logout(
 // ------------------------------------------------------ database / setup ---
 
 /// Same tables Laravel's migrations create, so the two apps can share a file.
-const SCHEMA: &[&str] = &[
-    "create table if not exists users (
+const SCHEMA: &str = "
+    create table if not exists users (
         id integer primary key autoincrement not null,
         name varchar not null,
         email varchar not null,
@@ -785,16 +855,25 @@ const SCHEMA: &[&str] = &[
         password varchar not null,
         remember_token varchar,
         created_at datetime,
-        updated_at datetime)",
-    "create unique index if not exists users_email_unique on users (email)",
-    "create table if not exists chirps (
+        updated_at datetime);
+    create unique index if not exists users_email_unique on users (email);
+    create table if not exists sessions (
+        id varchar primary key not null,
+        user_id integer,
+        ip_address varchar,
+        user_agent text,
+        payload text not null,
+        last_activity integer not null);
+    create index if not exists sessions_user_id_index on sessions (user_id);
+    create index if not exists sessions_last_activity_index on sessions (last_activity);
+    create table if not exists chirps (
         id integer primary key autoincrement not null,
         user_id integer not null,
         message varchar not null,
         created_at datetime,
         updated_at datetime,
-        foreign key (user_id) references users (id) on delete cascade)",
-];
+        foreign key (user_id) references users (id) on delete cascade);
+";
 
 /// Demo content for screenshots: (author index, minutes ago, edited, message).
 const DEMO_USERS: &[(&str, &str)] = &[
@@ -842,18 +921,16 @@ const DEMO_CHIRPS: &[(usize, i64, bool, &str)] = &[
 ];
 const DEMO_PASSWORD: &str = "password";
 
-async fn seed(db: &SqlitePool) -> AppResult<()> {
-    let (existing,) = sqlx::query_as::<_, (i64,)>("select count(*) from chirps")
-        .fetch_one(db)
-        .await?;
-    if existing > 0 {
+async fn seed(db: &Pool) -> AppResult<()> {
+    let existing = query(db, |conn| conn.prepare("select 1 from chirps")?.exists([])).await?;
+    if existing {
         println!("database already has chirps; nothing seeded");
         return Ok(());
     }
     let started = Utc::now();
     let mut ids = Vec::new();
     for (name, email) in DEMO_USERS {
-        ids.push(create_user(db, name, email, DEMO_PASSWORD.to_string(), &now()).await?);
+        ids.push(create_user(db, (*name).into(), (*email).into(), DEMO_PASSWORD.into()).await?);
     }
     for (author, minutes_ago, edited, message) in DEMO_CHIRPS {
         let created = started - chrono::Duration::minutes(*minutes_ago);
@@ -862,14 +939,14 @@ async fn seed(db: &SqlitePool) -> AppResult<()> {
         } else {
             created
         };
-        sqlx::query(
-            "insert into chirps (user_id, message, created_at, updated_at) values (?, ?, ?, ?)",
-        )
-        .bind(ids[*author])
-        .bind(*message)
-        .bind(created.format(TS_FORMAT).to_string())
-        .bind(updated.format(TS_FORMAT).to_string())
-        .execute(db)
+        let user_id = ids[*author];
+        query(db, move |conn| {
+            let at = |time: DateTime<Utc>| time.format(TS_FORMAT).to_string();
+            conn.execute(
+                INSERT_CHIRP,
+                params![user_id, message, at(created), at(updated)],
+            )
+        })
         .await?;
     }
     println!(
@@ -902,23 +979,14 @@ async fn run() -> AppResult<()> {
     let addr = setting("BIND_ADDR", "127.0.0.1:8002");
     let https_only = setting("COOKIE_SECURE", "false") == "true";
 
-    let db = SqlitePoolOptions::new()
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&db_path)
-                .create_if_missing(true)
-                .foreign_keys(true),
-        )
-        .await?;
-    for statement in SCHEMA {
-        sqlx::query(*statement).execute(&db).await?;
-    }
+    let db = connect(&db_path)?;
+    query(&db, |conn| conn.execute_batch(SCHEMA)).await?;
 
     if env::args().nth(1).as_deref() == Some("seed") {
         return seed(&db).await;
     }
 
-    let sessions = SessionManagerLayer::new(BoundedStore::default())
+    let sessions = SessionManagerLayer::new(DatabaseStore(db.clone()))
         .with_name("chirper_session")
         .with_secure(https_only)
         .with_http_only(true)
@@ -967,6 +1035,8 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn at(secs_ago: i64) -> String {
@@ -1009,32 +1079,27 @@ mod tests {
         assert!(!looks_like_email("a b@c.com"));
     }
 
-    fn record(signed_in: bool, minutes_left: i64) -> Record {
-        let mut data = HashMap::new();
-        if signed_in {
-            data.insert("user_id".to_string(), 1.into());
-        }
-        Record {
+    #[tokio::test]
+    async fn sessions_survive_in_the_database_until_they_expire() {
+        let path = env::temp_dir().join(format!("chirper-{}.sqlite", random_token()));
+        let db = connect(path.to_str().unwrap()).ok().unwrap();
+        query(&db, |conn| conn.execute_batch(SCHEMA))
+            .await
+            .ok()
+            .unwrap();
+        let store = DatabaseStore(db);
+        let mut record = Record {
             id: Id::default(),
-            data,
-            expiry_date: OffsetDateTime::now_utc() + Duration::minutes(minutes_left),
-        }
-    }
-
-    #[test]
-    fn a_full_store_drops_expired_then_anonymous_sessions() {
-        let mut sessions = HashMap::new();
-        let keep = record(true, 30);
-        sessions.insert(keep.id, keep.clone());
-        let expired = record(true, -1);
-        sessions.insert(expired.id, expired);
-        while sessions.len() <= MAX_SESSIONS {
-            let anonymous = record(false, 30);
-            sessions.insert(anonymous.id, anonymous);
-        }
-        make_room(&mut sessions);
-        assert_eq!(sessions.len(), 1);
-        assert!(sessions.contains_key(&keep.id));
+            data: HashMap::from([("user_id".to_string(), 1.into())]),
+            expiry_date: OffsetDateTime::now_utc() + Duration::minutes(5),
+        };
+        store.create(&mut record).await.unwrap();
+        assert_eq!(store.load(&record.id).await.unwrap(), Some(record.clone()));
+        record.expiry_date = OffsetDateTime::now_utc() - Duration::minutes(1);
+        store.save(&record).await.unwrap();
+        assert_eq!(store.load(&record.id).await.unwrap(), None);
+        store.delete(&record.id).await.unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

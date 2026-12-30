@@ -1,0 +1,359 @@
+[
+ {
+  "round": 1,
+  "variant": "php",
+  "per_second": 100.0,
+  "pages": 1040,
+  "codes": {
+   "200": 1040
+  },
+  "errors": {},
+  "p50_ms": 244.7,
+  "p99_ms": 2652.9,
+  "idle_mb": 41,
+  "peak_mb": 204,
+  "bytes": 72679,
+  "session_rows": 1547,
+  "log_errors": 0
+ },
+ {
+  "round": 1,
+  "variant": "php-sqlite-wal",
+  "per_second": 121.8,
+  "pages": 1245,
+  "codes": {
+   "200": 1245
+  },
+  "errors": {},
+  "p50_ms": 388.2,
+  "p99_ms": 2059.0,
+  "idle_mb": 37,
+  "peak_mb": 207,
+  "bytes": 72679,
+  "session_rows": 1802,
+  "log_errors": 0
+ },
+ {
+  "round": 1,
+  "variant": "laravel-rust",
+  "per_second": 1248.4,
+  "pages": 12511,
+  "codes": {
+   "200": 12511
+  },
+  "errors": {},
+  "p50_ms": 40.5,
+  "p99_ms": 64.0,
+  "idle_mb": 22,
+  "peak_mb": 83,
+  "bytes": 72645,
+  "session_rows": 17710,
+  "log_errors": 0
+ },
+ {
+  "round": 1,
+  "variant": "axum-sqlx-memory",
+  "per_second": 1208.3,
+  "pages": 12131,
+  "codes": {
+   "200": 12131
+  },
+  "errors": {},
+  "p50_ms": 41.8,
+  "p99_ms": 55.1,
+  "idle_mb": 1,
+  "peak_mb": 17,
+  "bytes": 72568,
+  "session_rows": 0,
+  "log_errors": 0
+ },
+ {
+  "round": 1,
+  "variant": "axum-sqlx-mimalloc",
+  "per_second": 1672.5,
+  "pages": 16777,
+  "codes": {
+   "200": 16777
+  },
+  "errors": {},
+  "p50_ms": 30.0,
+  "p99_ms": 39.5,
+  "idle_mb": 12,
+  "peak_mb": 45,
+  "bytes": 72568,
+  "session_rows": 0,
+  "log_errors": 0
+ },
+ {
+  "round": 1,
+  "variant": "axum-rusqlite-memory",
+  "per_second": 2979.7,
+  "pages": 29865,
+  "codes": {
+   "200": 29865
+  },
+  "errors": {},
+  "p50_ms": 16.5,
+  "p99_ms": 23.0,
+  "idle_mb": 10,
+  "peak_mb": 77,
+  "bytes": 72568,
+  "session_rows": 0,
+  "log_errors": 0
+ },
+ {
+  "round": 1,
+  "variant": "axum-rusqlite-database",
+  "per_second": 2075.5,
+  "pages": 20786,
+  "codes": {
+   "200": 20786
+  },
+  "errors": {},
+  "p50_ms": 22.7,
+  "p99_ms": 50.1,
+  "idle_mb": 10,
+  "peak_mb": 83,
+  "bytes": 72568,
+  "session_rows": 29651,
+  "log_errors": 0
+ },
+ {
+  "round": 2,
+  "variant": "php",
+  "per_second": 89.7,
+  "pages": 949,
+  "codes": {
+   "200": 949
+  },
+  "errors": {},
+  "p50_ms": 263.0,
+  "p99_ms": 3291.3,
+  "idle_mb": 38,
+  "peak_mb": 190,
+  "bytes": 72679,
+  "session_rows": 1457,
+  "log_errors": 0
+ },
+ {
+  "round": 2,
+  "variant": "php-sqlite-wal",
+  "per_second": 119.4,
+  "pages": 1219,
+  "codes": {
+   "200": 1219
+  },
+  "errors": {},
+  "p50_ms": 398.1,
+  "p99_ms": 2052.5,
+  "idle_mb": 37,
+  "peak_mb": 207,
+  "bytes": 72679,
+  "session_rows": 1745,
+  "log_errors": 0
+ },
+ {
+  "round": 2,
+  "variant": "laravel-rust",
+  "per_second": 1146.2,
+  "pages": 11495,
+  "codes": {
+   "200": 11495
+  },
+  "errors": {},
+  "p50_ms": 43.7,
+  "p99_ms": 71.3,
+  "idle_mb": 21,
+  "peak_mb": 79,
+  "bytes": 72645,
+  "session_rows": 16186,
+  "log_errors": 0
+ },
+ {
+  "round": 2,
+  "variant": "axum-sqlx-memory",
+  "per_second": 1112.7,
+  "pages": 11171,
+  "codes": {
+   "200": 11171
+  },
+  "errors": {},
+  "p50_ms": 45.2,
+  "p99_ms": 61.5,
+  "idle_mb": 2,
+  "peak_mb": 16,
+  "bytes": 72568,
+  "session_rows": 0,
+  "log_errors": 0
+ },
+ {
+  "round": 2,
+  "variant": "axum-sqlx-mimalloc",
+  "per_second": 1550.9,
+  "pages": 15561,
+  "codes": {
+   "200": 15561
+  },
+  "errors": {},
+  "p50_ms": 32.2,
+  "p99_ms": 43.6,
+  "idle_mb": 12,
+  "peak_mb": 55,
+  "bytes": 72568,
+  "session_rows": 0,
+  "log_errors": 0
+ },
+ {
+  "round": 2,
+  "variant": "axum-rusqlite-memory",
+  "per_second": 2876.7,
+  "pages": 28823,
+  "codes": {
+   "200": 28823
+  },
+  "errors": {},
+  "p50_ms": 17.1,
+  "p99_ms": 23.9,
+  "idle_mb": 10,
+  "peak_mb": 77,
+  "bytes": 72568,
+  "session_rows": 0,
+  "log_errors": 0
+ },
+ {
+  "round": 2,
+  "variant": "axum-rusqlite-database",
+  "per_second": 2053.3,
+  "pages": 20606,
+  "codes": {
+   "200": 20606
+  },
+  "errors": {},
+  "p50_ms": 23.1,
+  "p99_ms": 44.9,
+  "idle_mb": 10,
+  "peak_mb": 89,
+  "bytes": 72568,
+  "session_rows": 29120,
+  "log_errors": 0
+ },
+ {
+  "round": 3,
+  "variant": "php",
+  "per_second": 106.0,
+  "pages": 1110,
+  "codes": {
+   "200": 1110
+  },
+  "errors": {},
+  "p50_ms": 230.4,
+  "p99_ms": 2615.3,
+  "idle_mb": 37,
+  "peak_mb": 193,
+  "bytes": 72679,
+  "session_rows": 1611,
+  "log_errors": 0
+ },
+ {
+  "round": 3,
+  "variant": "php-sqlite-wal",
+  "per_second": 125.7,
+  "pages": 1284,
+  "codes": {
+   "200": 1284
+  },
+  "errors": {},
+  "p50_ms": 375.6,
+  "p99_ms": 2059.4,
+  "idle_mb": 37,
+  "peak_mb": 207,
+  "bytes": 72679,
+  "session_rows": 1845,
+  "log_errors": 0
+ },
+ {
+  "round": 3,
+  "variant": "laravel-rust",
+  "per_second": 1180.4,
+  "pages": 11838,
+  "codes": {
+   "200": 11838
+  },
+  "errors": {},
+  "p50_ms": 42.6,
+  "p99_ms": 66.6,
+  "idle_mb": 21,
+  "peak_mb": 78,
+  "bytes": 72645,
+  "session_rows": 16616,
+  "log_errors": 0
+ },
+ {
+  "round": 3,
+  "variant": "axum-sqlx-memory",
+  "per_second": 1139.7,
+  "pages": 11445,
+  "codes": {
+   "200": 11445
+  },
+  "errors": {},
+  "p50_ms": 44.2,
+  "p99_ms": 61.0,
+  "idle_mb": 2,
+  "peak_mb": 16,
+  "bytes": 72568,
+  "session_rows": 0,
+  "log_errors": 0
+ },
+ {
+  "round": 3,
+  "variant": "axum-sqlx-mimalloc",
+  "per_second": 1537.0,
+  "pages": 15415,
+  "codes": {
+   "200": 15415
+  },
+  "errors": {},
+  "p50_ms": 32.7,
+  "p99_ms": 42.2,
+  "idle_mb": 12,
+  "peak_mb": 48,
+  "bytes": 72568,
+  "session_rows": 0,
+  "log_errors": 0
+ },
+ {
+  "round": 3,
+  "variant": "axum-rusqlite-memory",
+  "per_second": 3050.5,
+  "pages": 30559,
+  "codes": {
+   "200": 30559
+  },
+  "errors": {},
+  "p50_ms": 16.2,
+  "p99_ms": 22.2,
+  "idle_mb": 10,
+  "peak_mb": 82,
+  "bytes": 72568,
+  "session_rows": 0,
+  "log_errors": 0
+ },
+ {
+  "round": 3,
+  "variant": "axum-rusqlite-database",
+  "per_second": 2358.6,
+  "pages": 23611,
+  "codes": {
+   "200": 23611
+  },
+  "errors": {},
+  "p50_ms": 20.0,
+  "p99_ms": 40.7,
+  "idle_mb": 10,
+  "peak_mb": 83,
+  "bytes": 72568,
+  "session_rows": 33496,
+  "log_errors": 0
+ }
+]
