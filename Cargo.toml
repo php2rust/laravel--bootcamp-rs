@@ -130,3 +130,13 @@ while_float = "warn"
 # Not enabled: exhaustive_enums and exhaustive_structs
 # (#apply-non_exhaustive-to-publicly-exposed-enums). They protect published APIs from
 # breaking changes; these crates are internal (publish = false).
+
+# For benchmarks and deployment only: the fastest and smallest program, but
+# every change compiles the whole program again and can take minutes. Use the
+# normal (dev) profile for all other builds and tests. `panic` keeps its
+# default: with "abort", one panic would stop the whole server.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
