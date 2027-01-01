@@ -1037,6 +1037,8 @@ async fn main() {
 mod tests {
     use std::fs;
 
+    use tokio::runtime;
+
     use super::*;
 
     fn at(secs_ago: i64) -> String {
@@ -1079,26 +1081,32 @@ mod tests {
         assert!(!looks_like_email("a b@c.com"));
     }
 
-    #[tokio::test]
-    async fn sessions_survive_in_the_database_until_they_expire() {
+    #[test]
+    fn sessions_survive_in_the_database_until_they_expire() {
         let path = env::temp_dir().join(format!("chirper-{}.sqlite", random_token()));
-        let db = connect(path.to_str().unwrap()).ok().unwrap();
-        query(&db, |conn| conn.execute_batch(SCHEMA))
-            .await
-            .ok()
-            .unwrap();
-        let store = DatabaseStore(db);
-        let mut record = Record {
-            id: Id::default(),
-            data: HashMap::from([("user_id".to_string(), 1.into())]),
-            expiry_date: OffsetDateTime::now_utc() + Duration::minutes(5),
-        };
-        store.create(&mut record).await.unwrap();
-        assert_eq!(store.load(&record.id).await.unwrap(), Some(record.clone()));
-        record.expiry_date = OffsetDateTime::now_utc() - Duration::minutes(1);
-        store.save(&record).await.unwrap();
-        assert_eq!(store.load(&record.id).await.unwrap(), None);
-        store.delete(&record.id).await.unwrap();
+        let runtime = runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let db = connect(path.to_str().unwrap()).ok().unwrap();
+            query(&db, |conn| conn.execute_batch(SCHEMA))
+                .await
+                .ok()
+                .unwrap();
+            let store = DatabaseStore(db);
+            let mut record = Record {
+                id: Id::default(),
+                data: HashMap::from([("user_id".to_string(), 1.into())]),
+                expiry_date: OffsetDateTime::now_utc() + Duration::minutes(5),
+            };
+            store.create(&mut record).await.unwrap();
+            assert_eq!(store.load(&record.id).await.unwrap(), Some(record.clone()));
+            record.expiry_date = OffsetDateTime::now_utc() - Duration::minutes(1);
+            store.save(&record).await.unwrap();
+            assert_eq!(store.load(&record.id).await.unwrap(), None);
+            store.delete(&record.id).await.unwrap();
+        });
+        // The pool closes its connections on the runtime's blocking threads.
+        // Dropping the runtime waits for them: Windows cannot delete an open file.
+        drop(runtime);
         fs::remove_file(path).unwrap();
     }
 
